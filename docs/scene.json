@@ -1,0 +1,14 @@
+{
+  "version": "0.6",
+  "decision": {"mode": "mark", "reason": "露台地面清楚，保持原机位", "next_step": "让她侧身看海，回头时拍"},
+  "position": {"subject_anchor": {"x": 0.35, "y": 0.81}, "spot_description": "花盆左侧开阔的浅色地砖", "distance_from_camera_steps": null},
+  "overlay": {"style": "figure", "figure_height_ratio": 0.58, "crop": null},
+  "camera": {"instruction": "保持横拍，海平线放平，保留右侧门廊"},
+  "pose": {"instruction": "侧身看海，轻轻回头"},
+  "filter": {"app": "iphone-photos", "name": "原片", "strength": null, "adjustments": [
+    {"control": "高光", "value": -24},
+    {"control": "阴影", "value": 14},
+    {"control": "暖色调", "value": -4}
+  ], "reason": "保留遮阳棚的亮部纹理，稍微减轻暖黄反光"},
+  "safety_notes": []
+}

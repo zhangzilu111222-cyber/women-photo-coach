@@ -11,6 +11,16 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageOps
 
+# Supported Simplified Chinese Photos controls for this coaching preset.
+FILTERS = {"原片", "鲜明", "鲜暖色", "鲜冷色", "反差色", "反差暖色", "反差冷色",
+           "单色", "银色调", "黑白"}
+CONTROL_MIN = {
+    **dict.fromkeys(("曝光", "鲜明度", "高光", "阴影", "对比度", "亮度", "黑点",
+                     "饱和度", "自然饱和度", "暖色调", "色调", "晕影"), -100),
+    **dict.fromkeys(("锐度", "清晰度", "降噪"), 0),
+}
+
+
 def fraction(value, name, positive=False):
     if (isinstance(value, bool) or not isinstance(value, (int, float))
             or not math.isfinite(value) or not 0 <= value <= 1
@@ -83,8 +93,10 @@ def draw_framing(image, framing):
 
 
 def check_recipe(recipe):
-    if not isinstance(recipe, dict) or not isinstance(recipe.get("name"), str) or not recipe["name"].strip():
+    if not isinstance(recipe, dict) or not isinstance(recipe.get("name"), str) or not recipe["name"]:
         raise ValueError("photo requires a named filter or 原片")
+    if recipe.get("app", "iphone-photos") != "iphone-photos" or recipe["name"] not in FILTERS:
+        raise ValueError("unsupported Photos filter, use 原片 or a listed preset")
     strength = recipe.get("strength")
     if recipe["name"] == "原片":
         if strength is not None:
@@ -98,10 +110,15 @@ def check_recipe(recipe):
     for entry in settings:
         if not isinstance(entry, dict) or type(entry.get("value")) is not int:
             raise ValueError("each adjustment needs an integer value")
-        control = entry.get("control")
-        if not isinstance(control, str) or not control.strip() or control.strip() in names:
-            raise ValueError("each adjustment needs a distinct control")
-        names.add(control.strip())
+        name = entry.get("control")
+        if not isinstance(name, str) or name.strip() not in CONTROL_MIN:
+            raise ValueError(f"unsupported Photos adjustment: {name}")
+        name = name.strip()
+        if name in names:
+            raise ValueError(f"duplicate adjustment: {name}")
+        if not CONTROL_MIN[name] <= entry["value"] <= 100:
+            raise ValueError(f"{name} must be between {CONTROL_MIN[name]} and 100")
+        names.add(name)
 
 
 def render(image, output, plan):
@@ -115,92 +132,149 @@ def render(image, output, plan):
     anchor = position.get("subject_anchor") if isinstance(position, dict) else None
     overlay = plan.get("overlay")
     current = plan["version"] == "0.6"
-    if current and image.is_file():
+    has_photo = image.is_file()
+    if current and has_photo:
         check_recipe(plan.get("filter"))
+
     if mode in {"recapture", "uncertain"}:
         if anchor is not None or overlay is not None:
             raise ValueError("a non-mark plan cannot contain overlay coordinates")
-        if current and (image.is_file() or plan.get("framing") is not None):
-            result = draw_framing(image, plan.get("framing"))
-            with output.open("xb") as file:
-                result.save(file, format="PNG")
-            return {"status":"rendered","style":"framing"}
-        return {"status":"skipped","mode":mode,"next_step":decision.get("next_step")}
-    if mode != "mark" or not isinstance(anchor, dict) or not isinstance(overlay, dict):
+        if not current or (not has_photo and plan.get("framing") is None):
+            return {"status": "skipped", "mode": mode, "next_step": decision.get("next_step")}
+        canvas = draw_framing(image, plan.get("framing"))
+        result = {"status": "rendered", "style": "framing"}
+    elif mode == "mark" and isinstance(anchor, dict) and isinstance(overlay, dict):
+        canvas, result = draw_position(image, anchor, overlay)
+    else:
         raise ValueError("mark requires anchor and overlay")
+
+    with output.open("xb") as file:
+        canvas.save(file, format="PNG")
+    return result
+
+
+def crop_box(crop, width, height):
+    """Return inclusive pixel bounds for a crop centered as close as possible to the request."""
+    if not isinstance(crop, dict) or crop.get("ratio") not in {"3:4", "4:3", "9:16", "16:9", "1:1"}:
+        raise ValueError("unsupported crop ratio")
+    cx = fraction(crop.get("center_x"), "crop center_x")
+    cy = fraction(crop.get("center_y", 0.5), "crop center_y")
+    a, b = map(int, crop["ratio"].split(":"))
+    cw, ch = min(width, height * a / b), min(height, width * b / a)
+    left = min(max(0, width * cx - cw / 2), width - cw)
+    top = min(max(0, height * cy - ch / 2), height - ch)
+    return left, top, left + cw - 1, top + ch - 1
+
+
+# Coordinates relative to the shoe, in units of figure height. Positive y points up.
+STANDING = (
+    (-.053,1), (.053,1), (.075,.93), (.067,.85), (.034,.82),
+    (.12,.8), (.18,.56), (.126,.54), (.074,.69), (.098,.44),
+    (.094,.01), (.022,.01), (0,.35), (-.022,.01), (-.094,.01),
+    (-.098,.44), (-.074,.69), (-.126,.54), (-.18,.56),
+    (-.12,.8), (-.034,.82), (-.067,.85), (-.075,.93), (-.053,1),
+)
+SEATED_LEFT = (
+    (.24,1), (.33,.98), (.35,.91), (.33,.85), (.28,.82),
+    (.34,.75), (.35,.48), (.33,.39), (.10,.37), (.06,.055),
+    (.04,.015), (-.065,.015), (-.06,.045), (-.015,.07),
+    (.008,.44), (.02,.51), (.22,.54), (.21,.64), (.14,.58),
+    (.045,.56), (.035,.60), (.12,.64), (.19,.77), (.23,.81),
+    (.21,.85), (.17,.87), (.20,.90), (.20,.96), (.24,1),
+)
+OUTLINES = {
+    "standing": STANDING,
+    "seated_left": SEATED_LEFT,
+    "seated_right": [(-x, y) for x, y in SEATED_LEFT],
+}
+
+
+def figure_capacity(box, foot, outline):
+    """Largest height that keeps the whole outline and its 5 px stroke in the box."""
+    left, top, right, bottom = box
+    x, y = foot
+    pad = 3
+    if bottom - y < pad:
+        return 0
+    horizontal = [dx for dx, _ in outline]
+    return min(y - top - pad, (x - left - pad) / -min(horizontal),
+               (right - x - pad) / max(horizontal))
+
+
+def fit_figure(frame, box, foot, outline, ratio):
+    """Return the chosen box, height in pixels (None for a foot marker), and reason."""
+    height = frame[3] + 1
+    size = (0.23 if ratio is None else fraction(ratio, "height", True)) * height
+    capacity = figure_capacity(box, foot, outline)
+    reason = None
+    if box != frame and size > capacity:
+        box = frame
+        capacity = figure_capacity(frame, foot, outline)
+        reason = "crop_removed"
+    if ratio is None:
+        size = min(size, capacity)
+    if size > capacity:
+        return frame, None, "figure_outside_frame"
+    if size < max(24, 0.07 * height):
+        return frame, None, "figure_too_small"
+    return box, size, reason
+
+
+def draw_figure(draw, foot, outline, size):
+    x, y = foot
+    points = [(x + dx * size, y - dy * size) for dx, dy in outline]
+    dash = max(5, size * .034)
+    draw.polygon(points, fill=(255, 255, 255, 74))
+    dashed(draw, points, 5, (10, 10, 10, 225), dash)
+    dashed(draw, points, 2, (255, 255, 255, 255), dash)
+
+
+def draw_position(image, anchor, overlay):
     x = fraction(anchor.get("x"), "x")
     y = fraction(anchor.get("y"), "y")
     style = overlay.get("style")
     if style not in {"figure", "anchor"}:
         raise ValueError("invalid overlay style")
-    raw_h = overlay.get("figure_height_ratio")
-    h = fraction(raw_h,"height",True) if style == "figure" and raw_h is not None else None
+    outline = OUTLINES.get(overlay.get("silhouette", "standing"))
+    if outline is None:
+        raise ValueError("unsupported silhouette")
     with Image.open(image) as im:
         base = ImageOps.exif_transpose(im).convert("RGBA")
-    base.thumbnail((2400,2400))
-    w, ht = base.size
-    if min(w,ht) < 32:
+    base.thumbnail((2400, 2400))
+    w, h = base.size
+    if min(w, h) < 32:
         raise ValueError("image is too small")
-    fx,fy = x*(w-1), y*(ht-1)
+
+    fx, fy = x * (w - 1), y * (h - 1)
+    frame = (0, 0, w - 1, h - 1)
     crop = overlay.get("crop")
-    layer = Image.new("RGBA",base.size)
-    d = ImageDraw.Draw(layer)
-    box = (0,0,w-1,ht-1)
-    if crop is not None:
-        if not isinstance(crop,dict) or crop.get("ratio") not in {"3:4","4:3","9:16","16:9","1:1"}:
-            raise ValueError("unsupported crop ratio")
-        cx = fraction(crop.get("center_x"), "crop center_x")
-        cy = fraction(crop.get("center_y", 0.5), "crop center_y")
-        a,b = map(int,crop["ratio"].split(":"))
-        cw,ch = min(w, ht*a/b), min(ht,w*b/a)
-        left = min(max(0, w*cx - cw/2), w-cw)
-        top = min(max(0, ht*cy - ch/2), ht-ch)
-        box = left,top,left+cw-1,top+ch-1
-        if not (box[0] <= fx <= box[2] and box[1] <= fy <= box[3]):
-            raise ValueError("anchor is outside the proposed crop")
-        d.rectangle((0,0,w-1,ht-1),fill=(0,0,0,90))
-        d.rectangle(box,fill=(0,0,0,0),outline=(255,212,92,255),width=3)
-    silhouette = overlay.get("silhouette", "standing")
-    if silhouette not in {"standing", "seated_left", "seated_right"}:
-        raise ValueError("unsupported silhouette")
+    box = frame if crop is None else crop_box(crop, w, h)
+    if not (box[0] <= fx <= box[2] and box[1] <= fy <= box[3]):
+        raise ValueError("anchor is outside the proposed crop")
+
+    result = {"status": "rendered", "style": style}
+    size = None
     if style == "figure":
-        # The seated profile reaches farther from the feet than the standing outline.
-        left_span, right_span = {"standing": (.20, .20), "seated_left": (.08, .36),
-                                 "seated_right": (.36, .08)}[silhouette]
-        available = min(fy-box[1]-3, (fx-box[0]-3)/left_span, (box[2]-fx-3)/right_span)
-        size = min(.23*ht if h is None else h*ht, available)
-        if size < max(24, .07*ht):
-            style = "anchor"
-        else:
-            coords = [(-.053,1),(.053,1),(.075,.93),(.067,.85),(.034,.82),
-                      (.12,.8),(.18,.56),(.126,.54),(.074,.69),(.098,.44),
-                      (.094,.01),(.022,.01),(0,.35),(-.022,.01),(-.094,.01),
-                      (-.098,.44),(-.074,.69),(-.126,.54),(-.18,.56),
-                      (-.12,.8),(-.034,.82),(-.067,.85),(-.075,.93),(-.053,1)]
-            if silhouette.startswith("seated_"):
-                # Profile facing image-left. The nearer shoe ends at the anchor.
-                coords = [(.24,1),(.33,.98),(.35,.91),(.33,.85),(.28,.82),
-                          (.34,.75),(.35,.48),(.33,.39),(.10,.37),(.06,.055),
-                          (.04,.015),(-.065,.015),(-.06,.045),(-.015,.07),
-                          (.008,.44),(.02,.51),(.22,.54),(.21,.64),(.14,.58),
-                          (.045,.56),(.035,.60),(.12,.64),(.19,.77),(.23,.81),
-                          (.21,.85),(.17,.87),(.20,.90),(.20,.96),(.24,1)]
-                if silhouette == "seated_right":
-                    coords = [(-dx, dy) for dx, dy in coords]
-            pts = [(fx+dx*size,fy-dy*size) for dx,dy in coords]
-            d.polygon(pts, fill=(255,255,255,74))
-            dashed(d,pts,5,(10,10,10,225),max(5,size*.034))
-            dashed(d,pts,2,(255,255,255,255),max(5,size*.034))
-    rr = max(6,min(w,ht)*.027)
-    ellipse = (fx-rr,fy-rr*.48,fx+rr,fy+rr*.48)
-    d.ellipse(ellipse,outline=(20,20,20,255),width=6)
-    d.ellipse(ellipse,outline=(255,225,108,255),width=3)
-    if output.resolve() == image.resolve() or output.exists():
-        raise ValueError("use a new output path")
-    out = Image.alpha_composite(base,layer).convert("RGB")
-    with output.open("xb") as f:
-        out.save(f, format="PNG")
-    return {"status":"rendered","style":style}
+        box, size, reason = fit_figure(frame, box, (fx, fy), outline, overlay.get("figure_height_ratio"))
+        result["rendered_height_ratio"] = None if size is None else round(size / h, 6)
+        if reason:
+            result["reason"] = reason
+        if size is None:
+            result["style"] = "anchor"
+
+    layer = Image.new("RGBA", base.size)
+    draw = ImageDraw.Draw(layer)
+    if box != frame:
+        draw.rectangle(frame, fill=(0, 0, 0, 90))
+        draw.rectangle(box, fill=(0, 0, 0, 0), outline=(255, 212, 92, 255), width=3)
+    if size is not None:
+        draw_figure(draw, (fx, fy), outline, size)
+    radius = max(6, min(w, h) * .027)
+    ellipse = (fx - radius, fy - radius * .48, fx + radius, fy + radius * .48)
+    draw.ellipse(ellipse, outline=(20, 20, 20, 255), width=6)
+    draw.ellipse(ellipse, outline=(255, 225, 108, 255), width=3)
+    return Image.alpha_composite(base, layer).convert("RGB"), result
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)

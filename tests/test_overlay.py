@@ -74,6 +74,62 @@ class OverlayTests(TestCase):
             self.assertEqual(self.cli(plan)[0], 2)
             self.assertFalse(self.dest.exists())
 
+    def test_unknown_or_out_of_range_adjustments_fail_before_drawing(self):
+        for example in EXAMPLES:
+            for control, value in [("仙气值", 10), ("仙气值", 999), ("高光", 101),
+                                   ("阴影", -101), ("锐度", -1), ("曝光", True)]:
+                with self.subTest(mode=example["decision"]["mode"], control=control, value=value):
+                    plan = deepcopy(example)
+                    plan["filter"]["adjustments"][0] = {"control": control, "value": value}
+                    self.assertEqual(self.cli(plan)[0], 2)
+                    self.assertFalse(self.dest.exists())
+
+    def test_filter_name_strength_and_duplicate_checks(self):
+        for name, strength in [("梦幻光", 30), ("原片", 1), ("鲜暖色", 101), ("鲜暖色", True)]:
+            plan = deepcopy(EXAMPLES[0])
+            plan["filter"].update(name=name, strength=strength)
+            self.assertEqual(self.cli(plan)[0], 2)
+            self.assertFalse(self.dest.exists())
+        plan = deepcopy(EXAMPLES[0])
+        plan["filter"]["adjustments"][0]["control"] = " 高光 "
+        self.assertEqual(self.cli(plan)[0], 2)
+        self.assertFalse(self.dest.exists())
+
+    def test_supported_recipe_boundaries(self):
+        plan = deepcopy(EXAMPLES[0])
+        plan["filter"].update(name="鲜暖色", strength=100, adjustments=[
+            {"control":"阴影", "value":100}, {"control":"高光", "value":-100},
+            {"control":"锐度", "value":0}, {"control":"降噪", "value":100}])
+        self.assertEqual(self.cli(plan)[0], 0)
+
+    def test_edge_keeps_anchor_without_misleading_tiny_figure(self):
+        Image.new("RGB", (600, 800), "gray").save(self.image)
+        plan = deepcopy(EXAMPLES[0])
+        plan["position"]["subject_anchor"] = {"x":0.05, "y":0.84}
+        plan["overlay"]["figure_height_ratio"] = 0.65
+        code, result = self.cli(plan)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["style"], "anchor")
+        self.assertEqual(result["reason"], "figure_outside_frame")
+        self.assertIsNone(result["rendered_height_ratio"])
+        with Image.open(self.dest) as im:
+            self.assertEqual(im.getpixel((30, 590)), (128, 128, 128))
+            marker = im.crop((10, 660, 50, 682))
+            self.assertIn((255, 225, 108), {rgb for _, rgb in marker.getcolors()})
+
+    def test_remove_conflicting_crop_before_dropping_figure(self):
+        plan = deepcopy(EXAMPLES[0])
+        plan["overlay"]["crop"] = {"ratio":"1:1", "center_x":0.5, "center_y":0.64}
+        plan["overlay"]["figure_height_ratio"] = 0.60
+        code, result = self.cli(plan)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["style"], "figure")
+        self.assertEqual(result["reason"], "crop_removed")
+        self.assertAlmostEqual(result["rendered_height_ratio"], 0.60)
+        with Image.open(self.dest) as im:
+            self.assertEqual(im.getpixel((20, 20)), (128,128,128))
+            self.assertNotEqual(im.getpixel((207, 120)), (128,128,128))
+
     def test_missing_framing_is_an_error_with_a_photo(self):
         plan = deepcopy(EXAMPLES[1])
         del plan["framing"]
@@ -93,6 +149,15 @@ class OverlayTests(TestCase):
     def test_insufficient_space_falls_back_to_anchor(self):
         p=deepcopy(EXAMPLES[0]); p["position"]["subject_anchor"]["y"]=0.04
         self.assertEqual(self.cli(p)[1]["style"],"anchor")
+
+    def test_unknown_height_with_no_space_reports_small_marker(self):
+        plan = deepcopy(EXAMPLES[0])
+        plan["overlay"]["figure_height_ratio"] = None
+        plan["position"]["subject_anchor"]["x"] = 0
+        code, result = self.cli(plan)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["style"], "anchor")
+        self.assertEqual(result["reason"], "figure_too_small")
 
     def test_unknown_height_still_draws_figurative_marker(self):
         p=deepcopy(EXAMPLES[0]); p["overlay"]["figure_height_ratio"]=None
@@ -134,6 +199,17 @@ class OverlayTests(TestCase):
                     self.assertNotEqual(im.getpixel((torso_x, 217)), background)
                     self.assertEqual(im.getpixel((319 - torso_x, 217)), background)
                 self.dest.unlink()
+
+    def test_seated_profile_only_fits_facing_the_near_edge(self):
+        plan = deepcopy(EXAMPLES[0])
+        for x, fits, clipped in [(0.1, "seated_left", "seated_right"),
+                                 (0.9, "seated_right", "seated_left")]:
+            plan["position"]["subject_anchor"]["x"] = x
+            for pose, style in [(fits, "figure"), (clipped, "anchor")]:
+                with self.subTest(x=x, pose=pose):
+                    plan["overlay"]["silhouette"] = pose
+                    self.assertEqual(self.cli(plan)[1]["style"], style)
+                    self.dest.unlink()
 
     def test_unknown_silhouette_rejected(self):
         plan = deepcopy(EXAMPLES[0])
